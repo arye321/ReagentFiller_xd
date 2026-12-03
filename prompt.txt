@@ -1,0 +1,31 @@
+Maka a WoW:Forever addon (new api make sure you know how it works)
+
+The addon is like the old addon for old wow versions E:\battlenet games\old World of Warcraft\_classic_era_\Interface\AddOns\ReagentFiller
+
+you can read that folder.
+
+dont copy it exactly, just understand the general idea, an addon that auto buys items that the user added to the list, and warns when they are low on stock in bag.
+
+the addon has a minimap icon: right click opens settings (the build in default addons settings location), left click opens the list window.
+
+the list window:
+-would make the defualt open and close sound and would close with esc.
+
+-allows to add/remove items. in the adding section, allow to shift click (link) and item dirctly, or paste item name (even with the []).
+
+____
+
+theres a moveable frame that shows up when items are low, it shows the icon of the item with text x/y (for example 3/20). tooltip shows more info . in the settings there a way to show this frame and a test toggle that shows an example of how it would look.
+
+setting that hides this frame in combat
+
+
+
+when openening a vendor window:
+
+a movable window to the right to the vendoer window that would show items on the list that can be bought, a button to fully stock each item , a button to buy all. toggle to auto buy when opening vendor.
+
+user the ./libs forlder if needed
+
+if im missing anything let me know
+
