@@ -297,9 +297,20 @@ local function Create()
     f.qtyBox:SetNumeric(true)
     f.qtyBox:SetMaxLetters(5)
     f.qtyBox:SetJustifyH("CENTER")
-    f.qtyBox:SetText(ns.DEFAULT_TARGET)
+    f.qtyBox:SetText("")
     f.qtyBox:SetScript("OnEnterPressed", TryAdd)
     f.qtyBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+
+    -- Empty box means "one full stack"; show that as a placeholder.
+    local qtyHint = f.qtyBox:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+    qtyHint:SetPoint("CENTER")
+    qtyHint:SetText("stack")
+    local function UpdateQtyHint(self)
+        qtyHint:SetShown(self:GetText() == "" and not self:HasFocus())
+    end
+    f.qtyBox:HookScript("OnTextChanged", UpdateQtyHint)
+    f.qtyBox:HookScript("OnEditFocusGained", UpdateQtyHint)
+    f.qtyBox:HookScript("OnEditFocusLost", UpdateQtyHint)
 
     local addBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     addBtn:SetSize(56, 22)

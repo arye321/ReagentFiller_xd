@@ -229,10 +229,15 @@ function ns.AddItem(id, target)
         ns.Print("Item #%s doesn't exist.", tostring(id))
         return false
     end
-    target = math.floor(tonumber(target) or ns.DEFAULT_TARGET)
-    if target < 1 then target = ns.DEFAULT_TARGET end
-    target = math.min(target, 99999)
     ns.RequestItem(id)
+    target = math.floor(tonumber(target) or 0)
+    if target < 1 then
+        -- No quantity given: keep one full stack of the item.
+        local stack = C_Item.GetItemMaxStackSizeByID and C_Item.GetItemMaxStackSizeByID(id)
+        if not stack then stack = select(8, GetItemInfo(id)) end
+        target = (stack and stack > 0) and stack or ns.DEFAULT_TARGET
+    end
+    target = math.min(target, 99999)
 
     local e = ns.FindItem(id)
     if e then
