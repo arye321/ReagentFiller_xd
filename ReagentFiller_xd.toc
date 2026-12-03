@@ -1,0 +1,19 @@
+## Interface: 16001
+## Title: ReagentFiller |cff33ff99xd|r
+## Notes: Keeps a list of items topped up: buys them at vendors and warns you when you run low.
+## Version: 1.0.0
+## IconTexture: Interface\Icons\INV_Misc_Bag_08
+## SavedVariables: ReagentFillerXDDB
+## SavedVariablesPerCharacter: ReagentFillerXDCharDB
+
+libs\LibStub\LibStub.lua
+libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
+libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
+libs\LibDBIcon-1.0\LibDBIcon-1.0.lua
+
+Core.lua
+ListWindow.lua
+LowStock.lua
+Merchant.lua
+Options.lua
+Minimap.lua
