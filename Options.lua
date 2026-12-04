@@ -67,6 +67,10 @@ local function Register()
         "As soon as you talk to a vendor, buy whatever it sells from your list to bring each active item up to its target.")
     Check("vendorPanel", "Show the vendor panel",
         "Show a panel to the right of the vendor window with the list items it sells, a Fill button for each and a Buy All button.")
+    Check("buyVials", "Buy vials for poisons",
+        "Poisons on your list are restocked at a poison vendor by buying their reagents. With this on, Buy All, "
+        .. "auto-buy and Fill also buy the vials they need (vials already in your bags are counted once, shared "
+        .. "between your poisons).\n\nWhen off, vials are only bought with a poison's +Vials button.")
     Check("printSummary", "Print purchases to chat",
         "After buying, print what was bought and what it cost.")
 

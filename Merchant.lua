@@ -6,6 +6,8 @@ ns.Merchant = M
 local STEP_DELAY = 0.2 -- seconds between purchase calls
 local MAX_CALLS = 100
 
+local LIMITS = { ["sold out"] = true, ["no gold"] = true, ["bags full"] = true }
+
 ---------------------------------------------------------------------------
 -- Reading the vendor
 ---------------------------------------------------------------------------
@@ -74,6 +76,13 @@ local function NewSpace()
     return space
 end
 
+local function CopySpace(space)
+    local copy = { general = space.general, special = {}, stackRoom = {} }
+    for i, sp in ipairs(space.special) do copy.special[i] = { family = sp.family, free = sp.free } end
+    for id, room in pairs(space.stackRoom) do copy.stackRoom[id] = room end
+    return copy
+end
+
 local function StackRoom(id, maxStack)
     local room = 0
     for bag = 0, ns.LastBag() do
@@ -87,10 +96,14 @@ local function StackRoom(id, maxStack)
     return room
 end
 
+local function EnsureStackRoom(space, id)
+    if not space.stackRoom[id] then space.stackRoom[id] = StackRoom(id, ns.MaxStack(id)) end
+end
+
 local function Reserve(space, id, qty)
     if qty <= 0 then return 0 end
     local maxStack = ns.MaxStack(id)
-    if not space.stackRoom[id] then space.stackRoom[id] = StackRoom(id, maxStack) end
+    EnsureStackRoom(space, id)
 
     local fromStacks = math.min(qty, space.stackRoom[id])
     space.stackRoom[id] = space.stackRoom[id] - fromStacks
@@ -124,56 +137,200 @@ end
 -- Planning
 ---------------------------------------------------------------------------
 
--- One row per list item this vendor sells, in list order.
+-- A vendor can restock a poison when it sells every reagent except the vials
+-- for gold (vials are optional: they are often in your bags already).
+local function SellsReagents(recipe, stock)
+    local any = false
+    for _, rg in ipairs(recipe.reagents) do
+        if not ns.Recipes.IsVial(rg.id) then
+            local it = stock[rg.id]
+            if not (it and it.gold) then return false end
+            any = true
+        end
+    end
+    return any
+end
+
+-- One row per list item this vendor can restock, in list order: items it
+-- sells, and poisons whose reagents it sells (row.recipe, with row.parts).
 --   status: "buy" | "full" | "off" (inactive item) | "cantbuy" (not for gold)
+--           | "ready" (a poison's reagents are all in your bags)
+--           | "vials" (a poison only lacks vials, which this plan doesn't buy)
 --           | "sold out" | "no gold" | "bags full"
--- onlyID plans just that item (the Fill button), active or not.
-function M.Plan(onlyID)
+-- onlyID plans just that item (the Fill buttons), active or not.
+-- vials: poisons also buy their missing vials (default: the buyVials option).
+function M.Plan(onlyID, vials)
+    if vials == nil then vials = ns.db.buyVials and true or false end
     local stock = M.Stock()
     local space = NewSpace()
     local money = GetMoney()
-    local plan = { rows = {}, total = 0, any = false }
+    local plan = { rows = {}, total = 0, any = false, vials = vials }
+    local taken = {} -- units of each vendor item already in this plan
+    local pool = {}  -- reagents in your bags not yet set aside for an earlier poison
+
+    local function Left(it)
+        if it.avail < 0 then return math.huge end
+        return it.avail * it.bundle - (taken[it.id] or 0)
+    end
+
+    -- Bag stock of a reagent is shared between poisons in list order, so a
+    -- vial counts once, not once per poison. A reagent that is on the list
+    -- itself keeps its own target back.
+    local function FromBags(id, want, take)
+        if not pool[id] then
+            local own = ns.FindItem(id)
+            pool[id] = math.max(0, ns.Count(id) - (own and own.target or 0))
+        end
+        local got = math.min(want, pool[id])
+        if take then pool[id] = pool[id] - got end
+        return got
+    end
+
+    local function Commit(row, buys, cost)
+        row.buys, row.cost = buys, cost
+        money = money - cost
+        for _, b in ipairs(buys) do taken[b.item.id] = (taken[b.item.id] or 0) + b.qty end
+        if #buys > 0 then
+            row.status = "buy"
+            plan.total = plan.total + cost
+            plan.any = true
+        else
+            row.status = row.limit
+        end
+    end
+
+    local function PlanItem(e, it)
+        local have = ns.Count(e.id)
+        local row = {
+            entry = e, item = it, have = have, target = e.target,
+            need = math.max(0, e.target - have),
+            active = e.enabled ~= false,
+            qty = 0, cost = 0, buys = {},
+        }
+        plan.rows[#plan.rows + 1] = row
+
+        if not it.gold then
+            row.status = "cantbuy"
+        elseif row.need == 0 then
+            row.status = "full"
+        elseif not (onlyID or row.active) then
+            row.status = "off"
+        else
+            local qty, limit = row.need, nil
+            local left = Left(it)
+            if left < qty then qty, limit = math.max(0, left), "sold out" end
+            if it.price > 0 then
+                local afford = math.floor(math.max(money, 0) * it.bundle / it.price)
+                if afford < qty then qty, limit = afford, "no gold" end
+            end
+            local fits = Reserve(space, e.id, qty)
+            if fits < qty then qty, limit = fits, "bags full" end
+
+            row.qty, row.limit = qty, limit
+            Commit(row, qty > 0 and { { item = it, qty = qty } } or {}, Cost(it, qty))
+        end
+    end
+
+    -- mine: the row goes in the plan. Otherwise it only claims its share of
+    -- the reagents in your bags, so a single-row plan matches the full one.
+    local function PlanRecipe(e, recipe, mine)
+        local active = e.enabled ~= false
+        local have = ns.Count(e.id)
+        local need = math.max(0, e.target - have)
+        local yield = math.max(1, recipe.yield or 1)
+        local crafts = math.ceil(need / yield)
+        local row = {
+            entry = e, recipe = recipe, have = have, target = e.target, need = need,
+            active = active, crafts = crafts, parts = {},
+            qty = 0, cost = 0, buys = {},
+            baseShort = 0, vialShort = 0, hasVial = false,
+        }
+        -- Inactive poisons don't claim bag stock (they aren't restocked
+        -- automatically), unless it's the one being filled.
+        local take = active or onlyID == e.id
+        for _, rg in ipairs(recipe.reagents) do
+            local total = crafts * rg.per
+            local bags = FromBags(rg.id, total, take)
+            local sold = stock[rg.id]
+            local p = {
+                id = rg.id, per = rg.per, total = total, bags = bags, short = total - bags,
+                vial = ns.Recipes.IsVial(rg.id),
+                item = (sold and sold.gold) and sold or nil, -- nil: not sold here
+            }
+            row.parts[#row.parts + 1] = p
+            if p.vial then
+                row.hasVial = true
+                if p.item then row.vialShort = row.vialShort + p.short end
+            else
+                row.baseShort = row.baseShort + p.short
+            end
+        end
+        if not mine then return end
+        plan.rows[#plan.rows + 1] = row
+
+        local function Wanted(p) return p.item ~= nil and (vials or not p.vial) end
+        local toBuy, vialsMissing = false, false
+        for _, p in ipairs(row.parts) do
+            if p.short > 0 then
+                if Wanted(p) then toBuy = true elseif p.vial then vialsMissing = true end
+            end
+        end
+        if crafts == 0 then
+            row.status = "full"
+            return
+        elseif not toBuy then
+            row.status = vialsMissing and "vials" or "ready"
+            return
+        elseif not (onlyID or active) then
+            row.status = "off"
+            return
+        end
+
+        -- Buy reagents for as many of the crafts as gold, stock and bag space allow.
+        for _, p in ipairs(row.parts) do EnsureStackRoom(space, p.id) end
+        local function Try(n)
+            local buys, cost = {}, 0
+            for _, p in ipairs(row.parts) do
+                local q = Wanted(p) and math.max(0, n * p.per - p.bags) or 0
+                if q > 0 then
+                    if q > Left(p.item) then return nil, "sold out" end
+                    buys[#buys + 1] = { item = p.item, qty = q }
+                    cost = cost + Cost(p.item, q)
+                end
+            end
+            if cost > money then return nil, "no gold" end
+            local trial = CopySpace(space)
+            for _, b in ipairs(buys) do
+                if Reserve(trial, b.item.id, b.qty) < b.qty then return nil, "bags full" end
+            end
+            return { buys = buys, cost = cost, space = trial }
+        end
+
+        local made = crafts
+        local res, limit = Try(crafts)
+        if not res then
+            local lo, hi = 0, crafts - 1 -- Try(0) always works
+            while lo < hi do
+                local mid = math.ceil((lo + hi) / 2)
+                if Try(mid) then lo = mid else hi = mid - 1 end
+            end
+            made, res = lo, Try(lo)
+        end
+        space = res.space
+        row.limit = limit
+        row.qty = math.min(made * yield, need) -- poisons the reagents will cover
+        Commit(row, res.buys, res.cost)
+    end
 
     for _, e in ipairs(ns.char.items) do
         local it = stock[e.id]
-        if it and (not onlyID or onlyID == e.id) then
-            local have = ns.Count(e.id)
-            local row = {
-                entry = e, item = it, have = have, target = e.target,
-                need = math.max(0, e.target - have),
-                active = e.enabled ~= false,
-                qty = 0, cost = 0,
-            }
-            plan.rows[#plan.rows + 1] = row
-
-            if not it.gold then
-                row.status = "cantbuy"
-            elseif row.need == 0 then
-                row.status = "full"
-            elseif not (onlyID or row.active) then
-                row.status = "off"
-            else
-                local qty, limit = row.need, nil
-                if it.avail >= 0 and it.avail * it.bundle < qty then
-                    qty, limit = it.avail * it.bundle, "sold out"
-                end
-                if it.price > 0 then
-                    local afford = math.floor(math.max(money, 0) * it.bundle / it.price)
-                    if afford < qty then qty, limit = afford, "no gold" end
-                end
-                local fits = Reserve(space, e.id, qty)
-                if fits < qty then qty, limit = fits, "bags full" end
-
-                row.qty, row.limit = qty, limit
-                row.cost = Cost(it, qty)
-                money = money - row.cost
-                if qty > 0 then
-                    row.status = "buy"
-                    plan.total = plan.total + row.cost
-                    plan.any = true
-                else
-                    row.status = limit
-                end
+        local mine = not onlyID or onlyID == e.id
+        if it then
+            if mine then PlanItem(e, it) end
+        else
+            local recipe = ns.Recipes.Get(e.id)
+            if recipe and (mine or e.enabled ~= false) and SellsReagents(recipe, stock) then
+                PlanRecipe(e, recipe, mine)
             end
         end
     end
@@ -193,12 +350,30 @@ local function Report(run)
     if #parts > 0 then
         ns.Print("Bought %s for %s.", table.concat(parts, ", "), ns.Money(run.spent))
     end
+
+    local vialsLeft, vialOrder = {}, {}
     for _, row in ipairs(run.plan.rows) do
+        local link = ns.ItemLink(row.entry.id)
         if row.status == "buy" and row.limit then
-            ns.Print("%s: only %d of %d (%s).", ns.ItemLink(row.entry.id), row.qty, row.need, row.limit)
-        elseif row.status == "sold out" or row.status == "no gold" or row.status == "bags full" then
-            ns.Print("%s: couldn't buy (%s).", ns.ItemLink(row.entry.id), row.status)
+            ns.Print("%s: %s %d of %d (%s).", link, row.recipe and "reagents for only" or "only",
+                row.qty, row.need, row.limit)
+        elseif LIMITS[row.status] then
+            ns.Print("%s: couldn't buy (%s).", link, row.status)
         end
+        if row.recipe and row.status == "buy" and not run.plan.vials then
+            for _, p in ipairs(row.parts) do
+                if p.vial and p.item and p.short > 0 then
+                    if not vialsLeft[p.id] then
+                        vialsLeft[p.id] = 0
+                        vialOrder[#vialOrder + 1] = p.id
+                    end
+                    vialsLeft[p.id] = vialsLeft[p.id] + p.short
+                end
+            end
+        end
+    end
+    for _, id in ipairs(vialOrder) do
+        ns.Print("Your poisons still need %dx %s (not bought: use +Vials).", vialsLeft[id], ns.ItemLink(id))
     end
 end
 
@@ -209,18 +384,29 @@ function M.Execute(plan)
         return false
     end
 
-    -- Split into as many calls as the vendor's per-purchase limit needs.
-    local calls = {}
+    -- Add up each item over all rows (poisons share reagents), then split it
+    -- into as many calls as the vendor's per-purchase limit needs.
+    local totals, items = {}, {}
     for _, row in ipairs(plan.rows) do
         if row.status == "buy" then
-            local it = row.item
-            local perCall = math.max(it.maxStack, it.bundle)
-            local left = row.qty
-            while left > 0 and #calls < MAX_CALLS do
-                local q = math.min(perCall, left)
-                calls[#calls + 1] = { it = it, qty = q }
-                left = left - q
+            for _, b in ipairs(row.buys) do
+                local id = b.item.id
+                if not totals[id] then
+                    totals[id] = 0
+                    items[#items + 1] = b.item
+                end
+                totals[id] = totals[id] + b.qty
             end
+        end
+    end
+    local calls = {}
+    for _, it in ipairs(items) do
+        local perCall = math.max(it.maxStack, it.bundle)
+        local left = totals[it.id]
+        while left > 0 and #calls < MAX_CALLS do
+            local q = math.min(perCall, left)
+            calls[#calls + 1] = { it = it, qty = q }
+            left = left - q
         end
     end
 
@@ -264,34 +450,47 @@ function M.BuyAll()
         return
     end
     local plan = M.Plan()
-    if not plan.any and #plan.rows > 0 then
-        local any
-        for _, row in ipairs(plan.rows) do
-            if row.status ~= "full" and row.status ~= "off" and row.status ~= "cantbuy" then any = true end
-        end
-        if not any then ns.Print("Everything this vendor sells from your list is stocked.") end
-    elseif #plan.rows == 0 then
+    if #plan.rows == 0 then
         ns.Print("This vendor doesn't sell anything on your list.")
+    elseif not plan.any then
+        local limited, vials, ready
+        for _, row in ipairs(plan.rows) do
+            if LIMITS[row.status] then limited = true end
+            if row.status == "vials" then vials = true end
+            if row.status == "ready" then ready = true end
+        end
+        if limited then
+            -- Execute's report says what stopped it.
+        elseif vials then
+            ns.Print("Your poisons only need vials: click +Vials, or tick Vials so Buy All buys them.")
+        elseif ready then
+            ns.Print("Nothing to buy: your bags have the reagents for your poisons. Craft them in your Poisons window.")
+        else
+            ns.Print("Everything this vendor sells from your list is stocked.")
+        end
     end
     M.Execute(plan)
 end
 
-function M.Fill(id)
-    if M.open then M.Execute(M.Plan(id)) end
+-- vials: also buy a poison's missing vials (default: the buyVials option).
+function M.Fill(id, vials)
+    if M.open then M.Execute(M.Plan(id, vials)) end
 end
 
 ---------------------------------------------------------------------------
 -- The panel next to the vendor window
 ---------------------------------------------------------------------------
 
-local W, ROW_H, TOP, BOTTOM = 300, 24, 26, 30
+local W, ROW_H, SUB_H, TOP, BOTTOM = 340, 24, 16, 26, 30
 local panel
-local rows = {}
+local rows, subs = {}, {}
 
 local STATUS_TEXT = {
     full = "Full",
     off = "Off",
     cantbuy = "N/A",
+    ready = "Ready",
+    vials = "Fill",
     ["sold out"] = "Sold out",
     ["no gold"] = "No gold",
     ["bags full"] = "Bags full",
@@ -304,35 +503,136 @@ local function Anchor()
     panel:SetPoint("TOPLEFT", MerchantFrame, "TOPRIGHT", o and o[1] or 2, o and o[2] or 0)
 end
 
+local function IconText(id)
+    return ("|T%s:0|t %s"):format(ns.ItemIcon(id), ns.ItemName(id))
+end
+
+local GREY, WHITE = { 0.8, 0.8, 0.8 }, { 1, 1, 1 }
+
+local function Pair(left, right, rc)
+    rc = rc or WHITE
+    GameTooltip:AddDoubleLine(tostring(left), tostring(right), GREY[1], GREY[2], GREY[3], rc[1], rc[2], rc[3])
+end
+
+local function Note(text, r, g, b)
+    GameTooltip:AddLine(text, r or 0.7, g or 0.7, b or 0.7, true)
+end
+
+-- Why a poison row has nothing to buy, or what holds it back.
+local function RecipeStatusNote(row)
+    local s = row.status
+    if s == "ready" then
+        Note(("Your bags have the reagents for the remaining %d. Craft them in your Poisons window."):format(row.need),
+            0.3, 1, 0.3)
+    elseif s == "vials" then
+        local sold = false
+        for _, p in ipairs(row.parts) do
+            if p.vial and p.short > 0 and p.item then sold = true end
+        end
+        if sold then
+            Note("Only vials are missing: +Vials buys them.", 1, 0.82, 0)
+        else
+            Note("Only vials are missing, and this vendor doesn't sell them.", 1, 0.5, 0.3)
+        end
+    elseif s == "off" then
+        Note("Inactive on your list: not bought by Buy All or auto-buy. Fill still buys it.")
+    elseif LIMITS[s] then
+        Note(("Can't buy any reagents (%s)."):format(s), 1, 0.5, 0.3)
+    end
+end
+
 local function RowTooltip(self)
     local row = self.data
     if not row then return end
     ns.ShowItemTooltip(self, row.entry.id)
-    local it = row.item
     GameTooltip:AddLine(" ")
     GameTooltip:AddLine(ns.TITLE, 0.2, 1, 0.6)
-    GameTooltip:AddDoubleLine("In your bags", ("%d / %d"):format(row.have, row.target), 0.8, 0.8, 0.8, 1, 1, 1)
+    Pair("In your bags", ("%d / %d"):format(row.have, row.target))
+
+    if row.recipe then
+        Note("Restocked by buying its reagents here; then craft it in your Poisons window.")
+        ns.Recipes.AddTooltipLines(GameTooltip, row.entry.id)
+        if row.status == "buy" then
+            Pair("Fill buys", ns.Money(row.cost), { 0.3, 1, 0.3 })
+            for _, b in ipairs(row.buys) do Pair("   " .. IconText(b.item.id), "x" .. b.qty) end
+            if row.limit then
+                Note(("Limited (%s): enough for %d of %d."):format(row.limit, row.qty, row.need), 1, 0.5, 0.3)
+            end
+            if not ns.db.buyVials and row.vialShort > 0 then
+                Note("Vials not included: +Vials buys them too.")
+            end
+        else
+            RecipeStatusNote(row)
+        end
+        GameTooltip:Show()
+        return
+    end
+
+    local it = row.item
     if it.gold then
         local what = it.bundle > 1 and ("%d for "):format(it.bundle) or ""
-        GameTooltip:AddDoubleLine("Vendor price", what .. ns.Money(it.price), 0.8, 0.8, 0.8, 1, 1, 1)
+        Pair("Vendor price", what .. ns.Money(it.price))
     end
     if row.status == "buy" then
-        GameTooltip:AddDoubleLine("Fill buys", ("%d for %s"):format(row.qty, ns.Money(row.cost)),
-            0.8, 0.8, 0.8, 0.3, 1, 0.3)
+        Pair("Fill buys", ("%d for %s"):format(row.qty, ns.Money(row.cost)), { 0.3, 1, 0.3 })
         if row.limit then GameTooltip:AddLine(("Limited: %s"):format(row.limit), 1, 0.5, 0.3) end
     elseif row.status == "off" then
-        GameTooltip:AddLine("Inactive on your list: not bought by Buy All or auto-buy. "
-            .. "Fill still buys it.", 0.7, 0.7, 0.7, true)
+        Note("Inactive on your list: not bought by Buy All or auto-buy. Fill still buys it.")
     elseif row.status == "cantbuy" then
         GameTooltip:AddLine("This vendor doesn't sell it for gold.", 1, 0.5, 0.3)
     end
     GameTooltip:Show()
 end
 
-local function CreateRow(i)
+-- Tooltip of a poison's Fill / +Vials button: exactly what a click buys now.
+local function BuyTooltip(owner, row, vials)
+    local r = M.Plan(row.entry.id, vials).rows[1]
+    GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+    GameTooltip:SetText(vials and "Fill with vials" or "Fill", 1, 1, 1)
+    if r and r.status == "buy" then
+        for _, b in ipairs(r.buys) do Pair(IconText(b.item.id), "x" .. b.qty) end
+        Pair("Cost", ns.Money(r.cost))
+        if r.limit then
+            Note(("Limited (%s): enough for %d of %d."):format(r.limit, r.qty, r.need), 1, 0.5, 0.3)
+        end
+    elseif r and r.status == "full" then
+        Note("Already stocked.", 0.3, 1, 0.3)
+    elseif r then
+        RecipeStatusNote(r)
+    end
+    if vials then
+        Note("Vials already in your bags are counted, shared between your poisons.")
+    elseif row.hasVial then
+        Note("Doesn't buy vials.")
+    end
+    GameTooltip:Show()
+end
+
+local function SubTooltip(self)
+    local p, row = self.part, self.row
+    if not p then return end
+    ns.ShowItemTooltip(self, p.id)
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine(ns.TITLE, 0.2, 1, 0.6)
+    Pair(("For %d %s"):format(row.need, ns.ItemName(row.entry.id)), p.total)
+    Pair("From your bags", p.bags)
+    Pair("Still needed", p.short, p.short > 0 and { 1, 0.82, 0 } or { 0.3, 1, 0.3 })
+    if p.vial then
+        Note("Vials are shared: the ones in your bags go to your poisons in list order.")
+    end
+    if p.short > 0 then
+        if not p.item then
+            Note("This vendor doesn't sell it.", 1, 0.5, 0.3)
+        elseif p.vial and not ns.db.buyVials then
+            Note("Not bought by Fill or Buy All: use +Vials, or tick Vials.", 1, 0.82, 0)
+        end
+    end
+    GameTooltip:Show()
+end
+
+local function CreateRow()
     local row = CreateFrame("Button", nil, panel.Inset)
     row:SetSize(W - 18, ROW_H)
-    row:SetPoint("TOPLEFT", 4, -4 - (i - 1) * ROW_H)
     row:SetScript("OnEnter", RowTooltip)
     row:SetScript("OnLeave", GameTooltip_Hide)
     local hl = row:CreateTexture(nil, "HIGHLIGHT")
@@ -346,24 +646,121 @@ local function CreateRow(i)
 
     row.name = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     row.name:SetPoint("LEFT", row.icon, "RIGHT", 5, 0)
-    row.name:SetWidth(126)
+    row.name:SetWidth(140)
     row.name:SetJustifyH("LEFT")
     row.name:SetWordWrap(false)
 
     row.count = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.count:SetPoint("LEFT", 152, 0)
-    row.count:SetWidth(56)
+    row.count:SetPoint("LEFT", 166, 0)
+    row.count:SetWidth(42)
     row.count:SetJustifyH("RIGHT")
 
+    -- +Vials sits at the right edge; Fill moves left of it when it's shown.
+    row.vials = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    row.vials:SetSize(52, 20)
+    row.vials:SetPoint("RIGHT", -2, 0)
+    row.vials:SetText("+Vials")
+    row.vials:SetScript("OnClick", function()
+        if row.data then M.Fill(row.data.entry.id, true) end
+    end)
+    row.vials:SetScript("OnEnter", function(self)
+        if row.data then BuyTooltip(self, row.data, true) end
+    end)
+    row.vials:SetScript("OnLeave", GameTooltip_Hide)
+
     row.fill = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-    row.fill:SetSize(62, 20)
-    row.fill:SetPoint("RIGHT", -2, 0)
     row.fill:SetScript("OnClick", function()
         if row.data then M.Fill(row.data.entry.id) end
     end)
-    row.fill:SetScript("OnEnter", function() RowTooltip(row) end)
+    row.fill:SetScript("OnEnter", function(self)
+        if not row.data then return end
+        if row.data.recipe then
+            BuyTooltip(self, row.data, ns.db.buyVials and true or false)
+        else
+            RowTooltip(row)
+        end
+    end)
     row.fill:SetScript("OnLeave", GameTooltip_Hide)
     return row
+end
+
+-- A reagent line under a poison row.
+local function CreateSub()
+    local sub = CreateFrame("Button", nil, panel.Inset)
+    sub:SetSize(W - 18, SUB_H)
+    sub:SetScript("OnEnter", SubTooltip)
+    sub:SetScript("OnLeave", GameTooltip_Hide)
+    local hl = sub:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetAllPoints()
+    hl:SetColorTexture(1, 1, 1, 0.04)
+
+    sub.icon = sub:CreateTexture(nil, "ARTWORK")
+    sub.icon:SetSize(14, 14)
+    sub.icon:SetPoint("LEFT", 26, 0)
+    sub.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+
+    sub.name = sub:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    sub.name:SetPoint("LEFT", sub.icon, "RIGHT", 5, 0)
+    sub.name:SetWidth(170)
+    sub.name:SetJustifyH("LEFT")
+    sub.name:SetWordWrap(false)
+
+    sub.count = sub:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    sub.count:SetPoint("RIGHT", -8, 0)
+    sub.count:SetWidth(110)
+    sub.count:SetJustifyH("RIGHT")
+    return sub
+end
+
+local function UpdateSub(sub, row, p)
+    sub.row, sub.part = row, p
+    sub.icon:SetTexture(ns.ItemIcon(p.id))
+    sub.name:SetText(ns.ItemName(p.id))
+    local excluded = p.vial and not ns.db.buyVials
+    if excluded then sub.name:SetTextColor(0.55, 0.55, 0.55) else sub.name:SetTextColor(0.85, 0.85, 0.85) end
+
+    if p.short <= 0 then
+        sub.count:SetText(("in bags (%d)"):format(p.total))
+        sub.count:SetTextColor(0.3, 1, 0.3)
+    elseif not p.item then
+        sub.count:SetText(("need %d, not sold"):format(p.short))
+        sub.count:SetTextColor(1, 0.3, 0.3)
+    else
+        sub.count:SetText(("buy %d"):format(p.short))
+        if excluded then sub.count:SetTextColor(0.55, 0.55, 0.55) else sub.count:SetTextColor(1, 1, 1) end
+    end
+end
+
+local function UpdateButtons(row, data)
+    local withVials = data.recipe and data.hasVial and not ns.db.buyVials
+    row.vials:SetShown(withVials)
+    row.fill:ClearAllPoints()
+    if withVials then
+        row.fill:SetSize(56, 20)
+        row.fill:SetPoint("RIGHT", row.vials, "LEFT", -2, 0)
+        row.vials:SetEnabled(not M.busy and data.crafts > 0 and data.vialShort > 0)
+    else
+        row.fill:SetSize(62, 20)
+        row.fill:SetPoint("RIGHT", -2, 0)
+    end
+
+    -- "off": inactive items can still be filled by hand.
+    if data.status == "buy" or data.status == "off" then
+        row.fill:SetText("Fill")
+        row.fill:SetEnabled(not M.busy)
+    else
+        row.fill:SetText(STATUS_TEXT[data.status] or "-")
+        row.fill:SetEnabled(false)
+    end
+end
+
+local function CheckTooltip(title, text)
+    return function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(title, 1, 1, 1)
+        GameTooltip:AddLine(text, nil, nil, nil, true)
+        GameTooltip:Show()
+    end
 end
 
 local function CreatePanel()
@@ -411,25 +808,34 @@ local function CreatePanel()
     panel.auto:SetSize(24, 24)
     panel.auto:SetPoint("BOTTOMLEFT", 4, 3)
     panel.auto:SetScript("OnClick", function(self) ns.SetOption("autoBuy", self:GetChecked() and true or false) end)
-    panel.auto:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Auto-buy", 1, 1, 1)
-        GameTooltip:AddLine("Buy everything on your list as soon as you open a vendor.", nil, nil, nil, true)
-        GameTooltip:Show()
-    end)
+    panel.auto:SetScript("OnEnter", CheckTooltip("Auto-buy",
+        "Buy everything on your list as soon as you open a vendor."))
     panel.auto:SetScript("OnLeave", GameTooltip_Hide)
     local autoLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     autoLabel:SetPoint("LEFT", panel.auto, "RIGHT", 0, 1)
     autoLabel:SetText("Auto-buy")
 
+    -- Only shown when a poison on the list uses vials.
+    panel.vials = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    panel.vials:SetSize(24, 24)
+    panel.vials:SetPoint("LEFT", autoLabel, "RIGHT", 6, -1)
+    panel.vials:SetScript("OnClick", function(self) ns.SetOption("buyVials", self:GetChecked() and true or false) end)
+    panel.vials:SetScript("OnEnter", CheckTooltip("Buy vials",
+        "Buy All, auto-buy and Fill also buy the vials your poisons need. Vials already in your bags "
+        .. "are counted once, shared between your poisons.\n\nWhen off, each poison has a +Vials button instead."))
+    panel.vials:SetScript("OnLeave", GameTooltip_Hide)
+    panel.vialsLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    panel.vialsLabel:SetPoint("LEFT", panel.vials, "RIGHT", 0, 1)
+    panel.vialsLabel:SetText("Vials")
+
     panel.buyAll = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-    panel.buyAll:SetSize(96, 22)
+    panel.buyAll:SetSize(90, 22)
     panel.buyAll:SetPoint("BOTTOMRIGHT", -6, 4)
     panel.buyAll:SetText("Buy All")
     panel.buyAll:SetScript("OnClick", M.BuyAll)
 
     local listBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-    listBtn:SetSize(64, 22)
+    listBtn:SetSize(56, 22)
     listBtn:SetPoint("RIGHT", panel.buyAll, "LEFT", -4, 0)
     listBtn:SetText("List")
     listBtn:SetScript("OnClick", ns.ToggleList)
@@ -450,9 +856,13 @@ function M.Refresh()
     end
     if not panel then CreatePanel() end
 
+    local y, nSubs, anyVials = 4, 0, false
     for i, data in ipairs(plan.rows) do
-        local row = rows[i] or CreateRow(i)
+        local row = rows[i] or CreateRow()
         rows[i] = row
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", 4, -y)
+        y = y + ROW_H
         row.data = data
         local id = data.entry.id
         row.icon:SetTexture(ns.ItemIcon(id))
@@ -468,34 +878,49 @@ function M.Refresh()
         else
             row.count:SetTextColor(1, 0.82, 0)
         end
-
-        if data.status == "buy" then
-            row.fill:SetText("Fill")
-            row.fill:SetEnabled(not M.busy)
-        elseif data.status == "off" and data.need > 0 then
-            row.fill:SetText("Fill") -- inactive items can still be filled by hand
-            row.fill:SetEnabled(not M.busy)
-        else
-            row.fill:SetText(STATUS_TEXT[data.status] or "-")
-            row.fill:SetEnabled(false)
-        end
+        UpdateButtons(row, data)
         row:Show()
+
+        -- A poison lists its reagents underneath: what to buy for the rest.
+        if data.recipe then
+            anyVials = anyVials or data.hasVial
+            if data.crafts > 0 then
+                for _, p in ipairs(data.parts) do
+                    nSubs = nSubs + 1
+                    local sub = subs[nSubs] or CreateSub()
+                    subs[nSubs] = sub
+                    sub:ClearAllPoints()
+                    sub:SetPoint("TOPLEFT", 4, -y)
+                    y = y + SUB_H
+                    UpdateSub(sub, data, p)
+                    sub:Show()
+                end
+                y = y + 3
+            end
+        end
     end
     for i = #plan.rows + 1, #rows do
         rows[i]:Hide()
         rows[i].data = nil
     end
+    for i = nSubs + 1, #subs do
+        subs[i]:Hide()
+        subs[i].row, subs[i].part = nil, nil
+    end
 
     if plan.any then
         panel.total:SetText("Total: " .. ns.Money(plan.total))
     else
-        panel.total:SetText("|cff33ff33All stocked|r")
+        panel.total:SetText("|cff33ff33Nothing to buy|r")
     end
     panel.buyAll:SetEnabled(plan.any and not M.busy)
     panel.buyAll:SetText(M.busy and "Buying..." or "Buy All")
     panel.auto:SetChecked(ns.db.autoBuy)
+    panel.vials:SetShown(anyVials)
+    panel.vialsLabel:SetShown(anyVials)
+    panel.vials:SetChecked(ns.db.buyVials)
 
-    panel:SetHeight(TOP + 8 + #plan.rows * ROW_H + 18 + BOTTOM)
+    panel:SetHeight(TOP + y + 4 + 18 + BOTTOM)
     panel:Show()
 end
 
@@ -542,4 +967,5 @@ ns.On("COUNTS_CHANGED", QueueRefresh)
 ns.On("LIST_CHANGED", QueueRefresh)
 ns.On("ITEMS_INFO", QueueRefresh)
 ns.On("SETTINGS_CHANGED", QueueRefresh)
+ns.On("RECIPES_CHANGED", QueueRefresh)
 ns.On("POSITIONS_RESET", Anchor)

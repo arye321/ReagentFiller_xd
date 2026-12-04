@@ -166,6 +166,13 @@ local function CreateRow(i)
     row.item:SetScript("OnEnter", function(self)
         if not row.entry then return end
         ns.ShowItemTooltip(self, row.entry.id)
+        if ns.Recipes.Get(row.entry.id) then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(ns.TITLE, 0.2, 1, 0.6)
+            GameTooltip:AddLine("At a poison vendor, its reagents are bought so you can craft up to your target.",
+                0.7, 0.7, 0.7, true)
+            ns.Recipes.AddTooltipLines(GameTooltip, row.entry.id)
+        end
         GameTooltip:Show()
     end)
     row.item:SetScript("OnLeave", GameTooltip_Hide)

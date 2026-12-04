@@ -11,6 +11,7 @@ ns.DEFAULTS = {
     autoBuy = true,       -- buy the list as soon as a vendor opens
     vendorPanel = true,   -- show the panel next to the vendor window
     printSummary = true,  -- print what was bought to chat
+    buyVials = false,     -- poisons: Buy All / auto-buy / Fill also buy vials
     lowEnabled = true,    -- show the low-stock frame
     lowPercent = 50,      -- an item is "low" below this % of its target
     hideInCombat = true,
@@ -18,6 +19,7 @@ ns.DEFAULTS = {
     lockLow = false,
     iconSize = 36,
     minimap = { hide = false },
+    recipes = {},         -- poison recipes read from the Poisons window (Recipes.lua)
 }
 
 ---------------------------------------------------------------------------
@@ -59,8 +61,9 @@ local handlers = {}
 
 function ns.OnEvent(event, fn)
     if not handlers[event] then
+        -- pcall: RegisterEvent errors on events this client doesn't have.
+        if not pcall(eventFrame.RegisterEvent, eventFrame, event) then return end
         handlers[event] = {}
-        eventFrame:RegisterEvent(event)
     end
     table.insert(handlers[event], fn)
 end
